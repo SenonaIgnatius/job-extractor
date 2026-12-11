@@ -45,6 +45,7 @@ def load_linkedin():
     return pd.DataFrame({
         "source": "linkedin",
         "title": raw["title"],
+        "location": raw["location"],
         "company": raw["company_id"],
         "text": raw["description"],
         "ref_employment": raw["formatted_work_type"],
@@ -64,6 +65,7 @@ def load_techjobs():
     return pd.DataFrame({
         "source": "techjobs",
         "title": raw["title"],
+        "location": raw["location"],
         "company": raw["company"],
         "text": raw["description"],
         "ref_employment": raw["employment_type"],
