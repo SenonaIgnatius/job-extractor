@@ -1,6 +1,7 @@
 import hashlib
 import json
 import time
+from collections import Counter
 from pathlib import Path
 
 import pandas as pd
@@ -31,17 +32,21 @@ def load_rows(source, split):
     return df.sample(frac=1, random_state=SEED)
 
 
-def load_done(path):
-    done = {}
+def read_records(path):
+    records = []
     if path.exists():
         with open(path, encoding="utf-8") as f:
             for line in f:
-                rec = json.loads(line)
-                done[rec["row_id"]] = rec
-    return done
+                records.append(json.loads(line))
+    return records
 
 
-def call_model(client, model, input_text, max_tries=5):
+def append_record(path, rec):
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+
+def call_model(client, model, input_text, max_tries=3):
     wait = 15
     for attempt in range(1, max_tries + 1):
         try:
@@ -76,6 +81,7 @@ def make_record(row_id, model, response, seconds):
     rec = {
         "row_id": row_id,
         "model": model,
+        "model_version": getattr(response, "model_version", None),
         "seconds": round(seconds, 2),
         "input_tokens": getattr(usage, "prompt_token_count", None),
         "output_tokens": getattr(usage, "candidates_token_count", None),
@@ -96,49 +102,80 @@ def make_record(row_id, model, response, seconds):
     return rec
 
 
+def label_row(client, available, input_text):
+    for model in list(available):
+        try:
+            response, seconds = call_model(client, model, input_text)
+            return model, response, seconds
+        except DailyQuotaReached:
+            print(f"  {model}: daily quota used up, skipping it for now")
+            available.remove(model)
+        except Exception as e:
+            print(f"  {model}: {type(e).__name__}: {str(e)[:100]}")
+            available.remove(model)
+    return None
+
+
 def summarize(path):
-    with open(path, encoding="utf-8") as f:
-        recs = [json.loads(line) for line in f]
+    recs = read_records(path)
     ok = [r["label"] for r in recs if r["status"] == "ok"]
     print(f"{len(recs)} records, {len(ok)} valid, {len(recs) - len(ok)} invalid")
+    print("labels per model:", dict(Counter(r["model"] for r in recs)))
     for field in JobPosting.model_fields:
         filled = sum(1 for lab in ok if lab[field] not in (None, []))
         print(f"  {field:22s} filled in {filled / max(len(ok), 1):.0%}")
 
 
-def run_labeling(source, split, n, model, api_key, sleep_s=4):
+def run_labeling(source, split, n, models, api_key, sleep_s=4):
     LABEL_DIR.mkdir(exist_ok=True)
     path = LABEL_DIR / f"{source}_{split}.jsonl"
     client = genai.Client(api_key=api_key)
+    available = list(models)
 
     targets = load_rows(source, split).head(n)
-    done = load_done(path)
-    todo = targets[~targets["row_id"].isin(set(done))]
-    print(f"{len(done)} already labeled, {len(todo)} to do (target {n})")
+    done_ids = {r["row_id"] for r in read_records(path)}
+    todo = targets[~targets["row_id"].isin(done_ids)]
+    print(f"{len(done_ids)} postings already labeled, {len(todo)} to do (target {n})")
 
-    fails = 0
     for i, (_, row) in enumerate(todo.iterrows(), start=1):
         input_text = build_input(row["title"], row["location"], row["text"])
-        try:
-            response, seconds = call_model(client, model, input_text)
-        except DailyQuotaReached:
-            print("Daily quota reached. Run the same command again later.")
+        result = label_row(client, available, input_text)
+        if result is None:
+            print("All models are out of quota or failing. Run again later.")
             break
-        except Exception as e:
-            fails += 1
-            print("  API error:", type(e).__name__, str(e)[:200])
-            if fails >= 5:
-                print("Too many failures in a row, stopping.")
-                break
-            continue
-        fails = 0
-
-        rec = make_record(row["row_id"], model, response, seconds)
-        with open(path, "a", encoding="utf-8") as f:
-            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-
+        model, response, seconds = result
+        append_record(path, make_record(row["row_id"], model, response, seconds))
         if i % 10 == 0:
             print(f"  {i}/{len(todo)} done in this run")
         time.sleep(sleep_s)
 
     summarize(path)
+
+
+def run_calibration(models, n, api_key, source="linkedin", split="train",
+                    sleep_s=4):
+    LABEL_DIR.mkdir(exist_ok=True)
+    path = LABEL_DIR / "calibration.jsonl"
+    client = genai.Client(api_key=api_key)
+
+    rows = load_rows(source, split).tail(n)
+    done_pairs = {(r["row_id"], r["model"]) for r in read_records(path)}
+
+    for model in models:
+        made = 0
+        for _, row in rows.iterrows():
+            if (row["row_id"], model) in done_pairs:
+                continue
+            input_text = build_input(row["title"], row["location"], row["text"])
+            try:
+                response, seconds = call_model(client, model, input_text)
+            except DailyQuotaReached:
+                print(f"{model}: daily quota used up")
+                break
+            except Exception as e:
+                print(f"{model}: {type(e).__name__}: {str(e)[:100]}")
+                break
+            append_record(path, make_record(row["row_id"], model, response, seconds))
+            made += 1
+            time.sleep(sleep_s)
+        print(f"{model}: {made} new calibration labels")
