@@ -1,0 +1,5 @@
+google-genai==3.9.0
+pandas
+pyarrow
+pydantic
+huggingface_hub
